@@ -1,4 +1,22 @@
 {
   "schema": 1,
-  "extensions": []
+  "extensions": [
+    {
+      "id": "system-monitor",
+      "name": "System Monitor",
+      "author": "Anchor",
+      "description": "See your PC's CPU, memory, disk and uptime from your phone.",
+      "repo": "anchor-software-org/system-monitor",
+      "version": 1,
+      "needs": [
+        "python3"
+      ],
+      "packages": {
+        "any": {
+          "sha256": "2d42036baa409b0a05b4ad88af785b49f253dd9359778eca1d99956559d573a3",
+          "size": 13574
+        }
+      }
+    }
+  ]
 }
