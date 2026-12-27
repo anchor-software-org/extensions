@@ -171,7 +171,7 @@ fn package(folder: &Path, tag: &str) -> Result<()> {
     let files = read_folder(&folder)?;
     let manifest = files.manifest()?;
     ensure!(
-        manifest.version == tag,
+        manifest.version.to_string() == tag,
         "the tag is {tag}, but manifest.json says {}",
         manifest.version
     );

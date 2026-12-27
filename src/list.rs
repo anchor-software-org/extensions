@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::files::{Files, parse_version, valid_id};
+use crate::files::{Files, valid_id};
 
 const PATH: &str = "extensions.json";
 const CPUS: [&str; 3] = ["x86_64", "aarch64", "any"];
@@ -26,7 +26,7 @@ struct Entry {
     author: String,
     description: String,
     repo: String,
-    version: String,
+    version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     needs: Vec<String>,
     packages: BTreeMap<String, Package>,
@@ -49,7 +49,7 @@ impl List {
         for e in &list.extensions {
             ensure!(valid_id(&e.id), "{PATH}: '{}' is not a valid id", e.id);
             ensure!(valid_repo(&e.repo), "{}: repo must look like owner/name", e.id);
-            ensure!(parse_version(&e.version).is_some(), "{}: version must look like 1.2.3", e.id);
+            ensure!(e.version > 0, "{}: version must be 1 or higher", e.id);
             ensure!(
                 !e.packages.is_empty() && e.packages.keys().all(|c| CPUS.contains(&c.as_str())),
                 "{}: packages must be for x86_64, aarch64 or any",
@@ -96,9 +96,9 @@ fn server(default: &str) -> String {
     env::var("EXT_TEST_SERVER").unwrap_or_else(|_| default.into())
 }
 
-fn fetch_package(repo: &str, version: &str, file: &str) -> Result<Vec<u8>> {
+fn fetch_package(repo: &str, tag: &str, file: &str) -> Result<Vec<u8>> {
     let web = server("https://github.com");
-    download(&format!("{web}/{repo}/releases/download/{version}/{file}"))
+    download(&format!("{web}/{repo}/releases/download/{tag}/{file}"))
 }
 
 /// Build a list entry from a repository's latest release.
@@ -129,7 +129,7 @@ fn latest(repo: &str) -> Result<Entry> {
         let mut found = describe(repo, cpu, &bytes).with_context(|| asset.name.clone())?;
         ensure!(found.id == id, "{} contains '{}'", asset.name, found.id);
         ensure!(
-            found.version == release.tag_name,
+            found.version.to_string() == release.tag_name,
             "the release is {}, but the manifest says {}",
             release.tag_name,
             found.version
@@ -192,7 +192,7 @@ pub fn update(id: &str) -> Result<()> {
 fn check_update(old: &Entry, new: &Entry) -> Result<()> {
     ensure!(new.id == old.id, "the id changed from '{}' to '{}'", old.id, new.id);
     ensure!(
-        parse_version(&new.version) > parse_version(&old.version),
+        new.version > old.version,
         "{}: the version must be higher than {}",
         old.id,
         old.version
@@ -220,7 +220,7 @@ pub fn check(base: Option<&str>) -> Result<()> {
             }
             for (cpu, package) in &entry.packages {
                 let file = format!("{}-{cpu}.tar.gz", entry.id);
-                let bytes = fetch_package(&entry.repo, &entry.version, &file)?;
+                let bytes = fetch_package(&entry.repo, &entry.version.to_string(), &file)?;
                 let mut found = describe(&entry.repo, cpu, &bytes).with_context(|| file.clone())?;
                 ensure!(found.packages.get(cpu) == Some(package), "{file}: the checksum is wrong");
                 found.packages = entry.packages.clone();

@@ -46,7 +46,7 @@ fn ext(folder: &Path, server: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// Write a small script extension.
-fn write_demo(folder: &Path, version: &str) {
+fn write_demo(folder: &Path, version: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(folder).unwrap();
     let manifest = serde_json::json!({
@@ -60,11 +60,12 @@ fn write_demo(folder: &Path, version: &str) {
     fs::set_permissions(folder.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn release(root: &Path, server: &str, pages: &Pages, version: &str) {
+fn release(root: &Path, server: &str, pages: &Pages, version: u32) {
     write_demo(&root.join("demo"), version);
-    ext(root, server, &["package", "demo", "--tag", version]).unwrap();
+    let tag = version.to_string();
+    ext(root, server, &["package", "demo", "--tag", &tag]).unwrap();
     let package = fs::read(root.join("demo/dist/demo-any.tar.gz")).unwrap();
-    let latest = serde_json::json!({"tag_name": version, "assets": [{"name": "demo-any.tar.gz"}, {"name": "notes.txt"}]});
+    let latest = serde_json::json!({"tag_name": tag, "assets": [{"name": "demo-any.tar.gz"}, {"name": "notes.txt"}]});
     let mut pages = pages.lock().unwrap();
     pages.insert("/repos/me/demo/releases/latest".into(), latest.to_string().into_bytes());
     pages.insert(format!("/me/demo/releases/download/{version}/demo-any.tar.gz"), package);
@@ -86,20 +87,20 @@ fn add_update_and_check() {
     git(root, &["add", "extensions.json"]);
     git(root, &["commit", "-qm", "empty"]);
 
-    release(root, &server, &pages, "1.9.0");
+    release(root, &server, &pages, 9);
     run(&["add", "me/demo"]).unwrap();
-    assert!(run(&["check", "--base", "HEAD"]).unwrap().contains("Demo 1.9.0 passed"));
+    assert!(run(&["check", "--base", "HEAD"]).unwrap().contains("Demo 9 passed"));
     assert!(run(&["add", "me/demo"]).unwrap_err().contains("already listed"));
-    assert!(run(&["update", "demo"]).unwrap_err().contains("higher than 1.9.0"));
+    assert!(run(&["update", "demo"]).unwrap_err().contains("higher than 9"));
     git(root, &["commit", "-qam", "add"]);
 
-    release(root, &server, &pages, "1.10.0");
+    release(root, &server, &pages, 10);
     run(&["update", "demo"]).unwrap();
     run(&["check", "--base", "HEAD"]).unwrap();
 
     // Changing the download after review must fail.
-    let url = "/me/demo/releases/download/1.10.0/demo-any.tar.gz";
-    let old = pages.lock().unwrap()["/me/demo/releases/download/1.9.0/demo-any.tar.gz"].clone();
+    let url = "/me/demo/releases/download/10/demo-any.tar.gz";
+    let old = pages.lock().unwrap()["/me/demo/releases/download/9/demo-any.tar.gz"].clone();
     pages.lock().unwrap().insert(url.into(), old);
     assert!(run(&["check", "--base", "HEAD"]).unwrap_err().contains("checksum is wrong"));
 }
@@ -109,15 +110,15 @@ fn bad_folders_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let check = || ext(root, "", &["check", "demo"]);
-    write_demo(&root.join("demo"), "1.0.0");
+    write_demo(&root.join("demo"), 1);
     check().unwrap();
-    assert!(ext(root, "", &["package", "demo", "--tag", "1.0.1"]).unwrap_err().contains("the tag is 1.0.1"));
-    write_demo(&root.join("demo"), "1.0");
+    assert!(ext(root, "", &["package", "demo", "--tag", "2"]).unwrap_err().contains("the tag is 2"));
+    write_demo(&root.join("demo"), 0);
     assert!(check().unwrap_err().contains("version"));
-    write_demo(&root.join("demo"), "1.0.0");
+    write_demo(&root.join("demo"), 1);
     fs::remove_file(root.join("demo/LICENSE")).unwrap();
     assert!(check().unwrap_err().contains("LICENSE"));
-    write_demo(&root.join("demo"), "1.0.0");
+    write_demo(&root.join("demo"), 1);
     fs::remove_file(root.join("demo/run.sh")).unwrap();
     assert!(check().unwrap_err().contains("run.sh is missing"));
     std::os::unix::fs::symlink("/etc/passwd", root.join("demo/link")).unwrap();
@@ -128,9 +129,9 @@ fn bad_folders_are_refused() {
 fn link_never_replaces_another_copy() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    write_demo(&root.join("demo"), "1.0.0");
+    write_demo(&root.join("demo"), 1);
     ext(root, "", &["link", "demo"]).unwrap();
     ext(root, "", &["link", "demo"]).unwrap();
-    write_demo(&root.join("other"), "1.0.0");
+    write_demo(&root.join("other"), 1);
     assert!(ext(root, "", &["link", "other"]).unwrap_err().contains("left alone"));
 }

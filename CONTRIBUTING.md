@@ -6,14 +6,14 @@ Your extension lives in your own GitHub repository. This one only holds the list
 
 1. Fill in `manifest.json`, add a `LICENSE` file, and check it with `cargo ext check ../my-extension`.
 2. Push it to a public GitHub repository.
-3. Push a tag that matches the version, such as `0.1.0`. The starter's workflow builds the packages and creates the release.
+3. Push a tag that matches the version, such as `1`. The starter's workflow builds the packages and creates the release.
 4. In your fork of this repository, run `cargo ext add you/my-extension`, commit `extensions.json`, and open a pull request.
 
 Once it's merged, everyone with community extensions turned on can install it.
 
 ## Update it
 
-Raise the version in `manifest.json`, push the matching tag, then run `cargo ext update my-extension` and open a pull request. The list pins the version and checksum, so nobody gets an update before it's reviewed.
+Add 1 to the version in `manifest.json`, push the matching tag, then run `cargo ext update my-extension` and open a pull request. The list pins the version and checksum, so nobody gets an update before it's reviewed.
 
 ## Script extensions
 

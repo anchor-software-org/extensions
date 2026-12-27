@@ -24,7 +24,7 @@ const LICENSES: [&str; 4] = ["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"];
 pub struct Manifest {
     pub id: String,
     pub name: String,
-    pub version: String,
+    pub version: u32,
     pub description: String,
     pub authors: Vec<String>,
     pub license: String,
@@ -42,14 +42,6 @@ pub fn valid_id(id: &str) -> bool {
     id.split('-').all(|part| {
         !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
     })
-}
-
-pub fn parse_version(text: &str) -> Option<[u64; 3]> {
-    let parts: Option<Vec<u64>> = text
-        .split('.')
-        .map(|p| p.parse().ok().filter(|n: &u64| n.to_string() == p))
-        .collect();
-    parts?.try_into().ok()
 }
 
 pub fn make_executable(path: &Path) -> Result<()> {
@@ -156,7 +148,7 @@ impl Files {
             !text.trim().is_empty() && text.chars().count() <= max && !text.contains(char::is_control)
         };
         ensure!(valid_id(&m.id), "id must use lowercase letters, digits and single hyphens");
-        ensure!(parse_version(&m.version).is_some(), "version must look like 1.2.3");
+        ensure!(m.version > 0, "version must be 1 or higher");
         ensure!(line(&m.name, 40), "name must be one line of up to 40 characters");
         ensure!(line(&m.description, 120), "description must be one line of up to 120 characters");
         ensure!(
