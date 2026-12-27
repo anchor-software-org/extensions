@@ -1,0 +1,3 @@
+[submodule "extensions/system-monitor"]
+	path = extensions/system-monitor
+	url = https://github.com/anchor-software-org/system-monitor

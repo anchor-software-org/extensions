@@ -6,7 +6,9 @@ on both your Linux desktop and your phone.
 ## Available extensions
 
 <!-- catalog:start -->
-No extensions are listed yet.
+| Extension | What it does | Version | Needs |
+| --- | --- | --- | --- |
+| [System Monitor](https://github.com/anchor-software-org/system-monitor) | See your PC's CPU, memory, disk and uptime from your phone. | 0.1.0 | python3 |
 <!-- catalog:end -->
 
 ## Install one
