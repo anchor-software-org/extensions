@@ -1,0 +1,2 @@
+[alias]
+ext = "run --quiet --release --"
