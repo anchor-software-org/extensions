@@ -1,0 +1,12 @@
+{
+  "id": "my-extension",
+  "name": "My Extension",
+  "version": "0.1.0",
+  "description": "Say what it does in one sentence.",
+  "authors": ["Your Name"],
+  "license": "MIT",
+  "repository": "https://github.com/you/my-extension",
+  "icon": "bolt",
+  "exec": ["python3", "-u", "main.py"],
+  "requires": ["python3"]
+}

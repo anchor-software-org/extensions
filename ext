@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Install, create and list Anchor extensions. Needs Python 3.11+ and git."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ID_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+VERSION_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
+REQUIRED = ("id", "name", "version", "description", "authors", "license", "repository", "exec")
+OPTIONAL = ("icon", "requires", "capabilities")
+ICONS = {"lightbulb", "bolt", "bluetooth", "sliders", "terminal", "music", "bell", "camera",
+         "monitor", "wifi", "globe", "folder", "palette"}
+LICENSE_NAMES = ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING")
+MAX_ICON = 64 * 1024
+MAX_UNPACKED = 5 * 1024 * 1024
+MARKER = ".installed-by-ext"
+CATALOG = ("<!-- catalog:start -->", "<!-- catalog:end -->")
+
+
+class Problem(Exception):
+    """A mistake to report to the user without a traceback."""
+
+
+def git(*args, cwd):
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if done.returncode:
+        raise Problem(f"git {args[0]} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def parse_registry(text):
+    try:
+        entries = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as err:
+        raise Problem(f"extensions.toml: {err}") from err
+    for ext_id, entry in entries.items():
+        if not ID_RE.fullmatch(ext_id):
+            raise Problem(f"extensions.toml: '{ext_id}' must use lowercase letters, digits and hyphens")
+        if not isinstance(entry, dict) or not isinstance(entry.get("version"), str):
+            raise Problem(f"extensions.toml: [{ext_id}] needs a version")
+        if set(entry) - {"version", "path"}:
+            raise Problem(f"extensions.toml: [{ext_id}] only accepts version and path")
+    return entries
+
+
+def load_registry(root):
+    return parse_registry((root / "extensions.toml").read_text())
+
+
+def write_registry(root, entries):
+    blocks = []
+    for ext_id in sorted(entries):
+        lines = [f"[{ext_id}]", f"version = {json.dumps(entries[ext_id]['version'])}"]
+        if entries[ext_id].get("path"):
+            lines.append(f"path = {json.dumps(entries[ext_id]['path'])}")
+        blocks.append("\n".join(lines) + "\n")
+    (root / "extensions.toml").write_text("\n".join(blocks))
+
+
+def source_dir(root, ext_id, entry):
+    base = (root / "extensions" / ext_id).resolve()
+    folder = (base / entry.get("path", ".")).resolve()
+    if not folder.is_relative_to(base):
+        raise Problem(f"{ext_id}: path must stay inside the extension")
+    return folder
+
+
+def read_manifest(folder):
+    try:
+        data = json.loads((folder / "manifest.json").read_text())
+    except FileNotFoundError as err:
+        raise Problem(f"{folder}: manifest.json is missing (is the submodule checked out?)") from err
+    except (json.JSONDecodeError, UnicodeDecodeError) as err:
+        raise Problem(f"{folder}/manifest.json: {err}") from err
+    if not isinstance(data, dict):
+        raise Problem(f"{folder}/manifest.json: must be a JSON object")
+    return data
+
+
+def package_files(folder):
+    """Files that ship: everything except dotfiles and Python caches."""
+    found = []
+    for current, dirs, names in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+        for name in sorted(dirs + names):
+            path = Path(current) / name
+            if path.is_symlink():
+                raise Problem(f"{path.relative_to(folder)}: symlinks are not allowed")
+            if name in names and not name.startswith(".") and not name.endswith(".pyc"):
+                found.append(path)
+    return found
+
+
+def license_file(folder, base):
+    for where in dict.fromkeys((folder, base)):
+        for name in LICENSE_NAMES:
+            if (where / name).is_file():
+                return where / name
+    return None
+
+
+def inspect(folder, base=None):
+    """Return (manifest, problems) for one extension folder."""
+    manifest = read_manifest(folder)
+    problems = []
+
+    def need(ok, message):
+        if not ok:
+            problems.append(message)
+        return ok
+
+    for key in REQUIRED:
+        need(key in manifest, f"manifest.json: '{key}' is missing")
+    for key in manifest:
+        need(key in REQUIRED + OPTIONAL, f"manifest.json: unknown field '{key}'")
+    for key in ("id", "name", "version", "description", "license", "repository", "icon"):
+        if key in manifest:
+            need(isinstance(manifest[key], str) and manifest[key].strip(),
+                 f"manifest.json: '{key}' must be text")
+    for key in ("authors", "exec", "requires", "capabilities"):
+        if key in manifest:
+            value = manifest[key]
+            need(isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
+                 and (value or key in ("requires", "capabilities")),
+                 f"manifest.json: '{key}' must be a list of text values")
+    if problems:
+        return manifest, problems
+
+    need(ID_RE.fullmatch(manifest["id"]), "id must use lowercase letters, digits and hyphens")
+    need(VERSION_RE.fullmatch(manifest["version"]), "version must look like 1.2.3")
+    need(len(manifest["name"]) <= 40, "name must be 40 characters or fewer")
+    need(len(manifest["description"]) <= 120, "description must be 120 characters or fewer")
+    need("\n" not in manifest["name"] + manifest["description"],
+         "name and description must each fit on one line")
+    need(re.fullmatch(r"https://[^\s<>()|]+", manifest["repository"]),
+         "repository must be an https:// link")
+    for cap in manifest.get("capabilities", []):
+        need(not re.match(r"org\.anchor(\.|$)", cap.strip()), f"capability '{cap}' is reserved for Anchor")
+
+    program = manifest["exec"][0]
+    if Path(program).is_absolute():
+        need(False, "exec must not use an absolute path")
+    elif "/" in program:
+        target = (folder / program).resolve()
+        if need(target.is_relative_to(folder.resolve()) and target.is_file(),
+                f"exec: '{program}' is not a file in the extension"):
+            need(os.access(target, os.X_OK), f"exec: '{program}' is not executable (chmod +x)")
+    else:
+        need(program in manifest.get("requires", []), f"requires must list '{program}', which exec runs")
+
+    icon = manifest.get("icon")
+    if icon and icon.lower().endswith(".png"):
+        path = (folder / icon).resolve()
+        if need(path.is_relative_to(folder.resolve()) and path.is_file(), f"icon: '{icon}' is missing"):
+            data = path.read_bytes()
+            need(data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) <= MAX_ICON,
+                 "icon must be a PNG of 64 KiB or less")
+    elif icon:
+        need(icon in ICONS, f"icon must be a .png file or one of: {', '.join(sorted(ICONS))}")
+
+    need(license_file(folder, base or folder), "add a LICENSE file")
+    try:
+        files = package_files(folder)
+    except Problem as err:
+        return manifest, problems + [str(err)]
+    need(sum(f.stat().st_size for f in files) <= MAX_UNPACKED, "files must total 5 MiB or less")
+    for path in files:
+        with path.open("rb") as handle:
+            if handle.read(4) == b"\x7fELF":
+                need(False, f"{path.relative_to(folder)}: compiled programs are not accepted, ship source")
+    return manifest, problems
+
+
+def load_all(root):
+    """Check every listed extension. Returns [(id, entry, folder, manifest)]."""
+    loaded, problems = [], []
+    entries = load_registry(root)
+    for ext_id, entry in entries.items():
+        try:
+            folder = source_dir(root, ext_id, entry)
+            manifest, found = inspect(folder, root / "extensions" / ext_id)
+        except Problem as err:
+            problems.append(f"{ext_id}: {err}")
+            continue
+        if not found and manifest["id"] != ext_id:
+            found.append(f"manifest id is '{manifest['id']}', but it is listed as '{ext_id}'")
+        if not found and manifest["version"] != entry["version"]:
+            found.append(f"manifest version is {manifest['version']}, but extensions.toml says {entry['version']}")
+        problems += [f"{ext_id}: {p}" for p in found]
+        loaded.append((ext_id, entry, folder, manifest))
+    if list(entries) != sorted(entries):
+        problems.append("extensions.toml must be in alphabetical order (run: ./ext sync)")
+    folders = root / "extensions"
+    if folders.is_dir():
+        for folder in sorted(folders.iterdir()):
+            if folder.is_dir() and folder.name not in entries:
+                problems.append(f"extensions/{folder.name} is not listed in extensions.toml")
+    if problems:
+        raise Problem("\n".join(problems))
+    return loaded
+
+
+def version_key(text):
+    return tuple(int(part) for part in text.split("."))
+
+
+def check_versions(root, base):
+    """A published version never changes: new contents need a higher version."""
+    fork = git("merge-base", base, "HEAD", cwd=root).strip()
+    shown = subprocess.run(["git", "show", f"{fork}:extensions.toml"], cwd=root,
+                           capture_output=True, text=True)
+    before = parse_registry(shown.stdout) if shown.returncode == 0 else {}
+    problems = []
+    for ext_id, entry in load_registry(root).items():
+        old = before.get(ext_id)
+        if not old:
+            continue
+        changed = git("diff", "--name-only", fork, "--", f"extensions/{ext_id}", cwd=root).strip()
+        same_listing = old == entry
+        newer = version_key(entry["version"]) > version_key(old["version"])
+        if (changed or not same_listing) and not newer:
+            problems.append(f"{ext_id}: raise the version above {old['version']}")
+    if problems:
+        raise Problem("\n".join(problems))
+
+
+def cell(text):
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"([\\`*_\[\]|])", r"\\\1", text)
+
+
+def render_catalog(loaded):
+    if not loaded:
+        return "No extensions are listed yet."
+    rows = ["| Extension | What it does | Version | Needs |", "| --- | --- | --- | --- |"]
+    for _, _, _, m in sorted(loaded, key=lambda item: item[3]["name"].lower()):
+        needs = ", ".join(cell(r) for r in m.get("requires", [])) or "Nothing extra"
+        rows.append(f"| [{cell(m['name'])}]({m['repository']}) | {cell(m['description'])} "
+                    f"| {m['version']} | {needs} |")
+    return "\n".join(rows)
+
+
+def with_catalog(readme, loaded):
+    start, end = CATALOG
+    if readme.count(start) != 1 or readme.count(end) != 1:
+        raise Problem("README.md: catalog markers are missing")
+    head, rest = readme.split(start)
+    return f"{head}{start}\n{render_catalog(loaded)}\n{end}{rest.split(end)[1]}"
+
+
+def sync(root):
+    write_registry(root, load_registry(root))
+    loaded = load_all(root)
+    readme = root / "README.md"
+    readme.write_text(with_catalog(readme.read_text(), loaded))
+
+
+def config_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "anchor"
+
+
+def fetch_submodule(root, ext_id):
+    modules = root / ".gitmodules"
+    if modules.is_file() and f"path = extensions/{ext_id}\n" in modules.read_text():
+        git("submodule", "update", "--init", "--", f"extensions/{ext_id}", cwd=root)
+        return True
+    return False
+
+
+def install(root, config, ext_id):
+    """Copy a listed extension into Anchor's folder. Returns its manifest."""
+    entries = load_registry(root)
+    if ext_id not in entries:
+        raise Problem(f"there is no extension called '{ext_id}' (see: ./ext list)")
+    fetch_submodule(root, ext_id)
+    base = root / "extensions" / ext_id
+    folder = source_dir(root, ext_id, entries[ext_id])
+    manifest, problems = inspect(folder, base)
+    if manifest.get("id") != ext_id:
+        problems.append(f"manifest id does not match '{ext_id}'")
+    if problems:
+        raise Problem("\n".join(problems))
+    target = config / "extensions" / ext_id
+    if target.is_symlink() or (target.exists() and not (target / MARKER).is_file()):
+        raise Problem(f"{target} was not installed by this tool, so it was left alone")
+
+    # Build the copy next to the extensions folder so Anchor never sees half of it.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".ext-", dir=config) as temp:
+        fresh = Path(temp) / "new"
+        fresh.mkdir()
+        for source in package_files(folder):
+            dest = fresh / source.relative_to(folder)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest)
+        licence = license_file(folder, base)
+        if not (fresh / licence.name).exists():
+            shutil.copy2(licence, fresh / licence.name)
+        (fresh / MARKER).write_text(manifest["version"] + "\n")
+        old = Path(temp) / "old"
+        if target.exists():
+            target.rename(old)
+        try:
+            fresh.rename(target)
+        except OSError:
+            if old.exists():
+                old.rename(target)
+            raise
+    return manifest
+
+
+def remove(config, ext_id):
+    target = config / "extensions" / ext_id
+    if not ID_RE.fullmatch(ext_id) or not (target.exists() or target.is_symlink()):
+        raise Problem(f"'{ext_id}' is not installed")
+    if target.is_symlink():
+        target.unlink()
+    elif (target / MARKER).is_file():
+        shutil.rmtree(target)
+    else:
+        raise Problem(f"{target} was not installed by this tool, so it was left alone")
+
+
+def cmd_list(_args):
+    for ext_id, entry in load_registry(ROOT).items():
+        target = config_dir() / "extensions" / ext_id
+        state = ""
+        if target.is_symlink():
+            state = "  [linked]"
+        elif (target / MARKER).is_file():
+            state = f"  [installed {(target / MARKER).read_text().strip()}]"
+        print(f"{ext_id} {entry['version']}{state}")
+
+
+def cmd_install(args):
+    updating = (config_dir() / "extensions" / args.id / MARKER).is_file()
+    manifest = install(ROOT, config_dir(), args.id)
+    print(f"{'Updated' if updating else 'Installed'} {manifest['name']} {manifest['version']}")
+    missing = [r for r in manifest.get("requires", []) if not shutil.which(r)]
+    if missing:
+        print(f"It also needs these programs, which were not found: {', '.join(missing)}")
+    if updating:
+        print("In Anchor, open Extensions and click Restart if it is running.")
+    else:
+        print("In Anchor, open Extensions and click Enable. It runs with your user permissions.")
+
+
+def cmd_remove(args):
+    remove(config_dir(), args.id)
+    print(f"Removed {args.id}")
+
+
+def cmd_new(args):
+    if not ID_RE.fullmatch(args.id):
+        raise Problem("the id must use lowercase letters, digits and hyphens")
+    target = Path(args.dir or args.id).resolve()
+    if target.exists():
+        raise Problem(f"{target} already exists")
+    shutil.copytree(ROOT / "template", target)
+    manifest = json.loads((target / "manifest.json").read_text())
+    manifest["id"] = args.id
+    manifest["name"] = args.id.replace("-", " ").title()
+    (target / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Created {target}\nNext: fill in manifest.json, add a LICENSE file, then run:")
+    print(f"  ./ext check {target}\n  ./ext link {target}")
+
+
+def cmd_check(args):
+    if args.folder:
+        manifest, problems = inspect(Path(args.folder).resolve())
+        if problems:
+            raise Problem("\n".join(problems))
+        print(f"{manifest['id']} {manifest['version']} is ready")
+        return
+    loaded = load_all(ROOT)
+    readme = (ROOT / "README.md").read_text()
+    if with_catalog(readme, loaded) != readme:
+        raise Problem("README.md catalog is out of date (run: ./ext sync)")
+    if args.base:
+        check_versions(ROOT, args.base)
+    print(f"{len(loaded)} extension(s) passed")
+
+
+def cmd_link(args):
+    folder = Path(args.folder).resolve()
+    manifest, problems = inspect(folder)
+    if problems:
+        raise Problem("\n".join(problems))
+    target = config_dir() / "extensions" / manifest["id"]
+    if target.is_symlink() and target.resolve() == folder:
+        print(f"Already linked at {target}")
+        return
+    if target.exists() or target.is_symlink():
+        raise Problem(f"{target} already exists, so it was left alone")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(folder, target_is_directory=True)
+    print(f"Linked {target}\nIn Anchor, open Extensions, click Rescan, then Enable.")
+
+
+def cmd_add(args):
+    if not ID_RE.fullmatch(args.id):
+        raise Problem("the id must use lowercase letters, digits and hyphens")
+    entries = load_registry(ROOT)
+    if args.id in entries or (ROOT / "extensions" / args.id).exists():
+        raise Problem(f"{args.id} already exists")
+    if not args.repository.startswith("https://"):
+        raise Problem("the repository must be a public https:// address")
+    git("submodule", "add", "--", args.repository, f"extensions/{args.id}", cwd=ROOT)
+    entry = {"version": "0.0.0", **({"path": args.path} if args.path else {})}
+    entry["version"] = str(read_manifest(source_dir(ROOT, args.id, entry)).get("version", "0.0.0"))
+    entries[args.id] = entry
+    write_registry(ROOT, entries)
+    sync(ROOT)
+    print(f"Added {args.id} {entry['version']}. Commit the changes and open a pull request.")
+
+
+def cmd_update(args):
+    entries = load_registry(ROOT)
+    if args.id not in entries:
+        raise Problem(f"{args.id} is not listed")
+    if fetch_submodule(ROOT, args.id):
+        git("submodule", "update", "--remote", "--", f"extensions/{args.id}", cwd=ROOT)
+    manifest = read_manifest(source_dir(ROOT, args.id, entries[args.id]))
+    entries[args.id]["version"] = str(manifest.get("version", ""))
+    write_registry(ROOT, entries)
+    sync(ROOT)
+    print(f"{args.id} is now {entries[args.id]['version']}. Commit the changes and open a pull request.")
+
+
+def cmd_sync(_args):
+    sync(ROOT)
+    print("extensions.toml and the README catalog are up to date")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(required=True, metavar="command")
+
+    def command(name, run, text):
+        made = sub.add_parser(name, help=text, description=text)
+        made.set_defaults(run=run)
+        return made
+
+    command("list", cmd_list, "Show the available extensions")
+    p = command("install", cmd_install, "Install or update an extension")
+    p.add_argument("id")
+    p = command("remove", cmd_remove, "Remove an installed or linked extension")
+    p.add_argument("id")
+    p = command("new", cmd_new, "Start an extension from the template")
+    p.add_argument("id")
+    p.add_argument("dir", nargs="?", help="folder to create (default: the id)")
+    p = command("check", cmd_check, "Check one extension folder, or the whole registry")
+    p.add_argument("folder", nargs="?")
+    p.add_argument("--base", help="also check version bumps against this git ref")
+    p = command("link", cmd_link, "Load an extension folder into your local Anchor")
+    p.add_argument("folder")
+    p = command("add", cmd_add, "List a new extension from its git repository")
+    p.add_argument("id")
+    p.add_argument("repository")
+    p.add_argument("--path", help="folder inside the repository, if not the top level")
+    p = command("update", cmd_update, "Move a listed extension to its newest version")
+    p.add_argument("id")
+    command("sync", cmd_sync, "Sort extensions.toml and rebuild the README catalog")
+
+    args = parser.parse_args()
+    try:
+        args.run(args)
+    except Problem as err:
+        sys.exit("\n".join(f"error: {line}" for line in str(err).splitlines()))
+
+
+if __name__ == "__main__":
+    main()
