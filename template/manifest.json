@@ -1,7 +1,7 @@
 {
   "id": "my-extension",
   "name": "My Extension",
-  "version": "0.1.0",
+  "version": 1,
   "description": "Say what it does in one sentence.",
   "authors": ["Your Name"],
   "license": "MIT",
