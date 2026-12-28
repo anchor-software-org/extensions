@@ -7,15 +7,15 @@
       "author": "Anchor",
       "description": "Change slides and keep time from your phone.",
       "repo": "anchor-software-org/presentation-remote",
-      "version": 1,
+      "version": 2,
       "packages": {
         "aarch64": {
-          "sha256": "90410464dd5df6445005652eba150171c368fe16951391730e703e33c3658a16",
-          "size": 1904023
+          "sha256": "64d3e301a5d77deb14ee1bc6b84b47e643d477b2695156bdaf8571a4483aeb92",
+          "size": 1903064
         },
         "x86_64": {
-          "sha256": "6d78c69e89dc3099f756b8df3053572ad86040a26a09491185657bb1dc77c70c",
-          "size": 1900548
+          "sha256": "7d75833d35d831d316463e32bb66bde705d37de40420011fc737fbfd16280a7c",
+          "size": 1906178
         }
       }
     },
